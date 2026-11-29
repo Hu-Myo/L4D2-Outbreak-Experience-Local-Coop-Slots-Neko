@@ -28,7 +28,7 @@ Windows용 플러그인은 Steam 빌드 `26770911`과 이전에 확인한 게임
 
 ### 선택 사항 · 추가 생존자 HUD
 
-[추가 생존자 HUD](https://github.com/Hu-Myo/L4D2-Outbreak-Experience-HUD-Neko/releases/latest)를 함께 설치하면 추가 팀원 카드를 볼 수 있습니다.
+[추가 생존자 HUD](https://github.com/Hu-Myo/L4D2-Outbreak-Experience-HUD-Neko/blob/main/README.ko.md)를 함께 설치하면 추가 팀원 카드를 볼 수 있습니다.
 
 ## 캠페인 동작
 

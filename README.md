@@ -28,7 +28,7 @@ The standard in-game menu works with Local Co-op Slots alone. If you used an ear
 
 ### Optional teammate HUD
 
-Install the [Extra Survivor HUD](https://github.com/Hu-Myo/L4D2-Outbreak-Experience-HUD-Neko/releases/latest) alongside this plugin to show cards for additional teammates.
+Install the [Extra Survivor HUD](https://github.com/Hu-Myo/L4D2-Outbreak-Experience-HUD-Neko/blob/main/README.md) alongside this plugin to show cards for additional teammates.
 
 ## Campaign behavior
 
