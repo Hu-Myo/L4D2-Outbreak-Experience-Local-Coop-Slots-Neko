@@ -22,6 +22,8 @@ The Windows plugin supports Steam build `26770911` and the previous verified bui
 
 ### Extended lobbies
 
+With Extended Lobby Slots installed, create a co-op lobby with **Local Server** and **Friends Only** or **Private** access. Turn on **Extended Lobby** in the campaign settings, then use the lobby's **+** and **−** buttons as the host to set the capacity from 2 to 8 players before starting the game.
+
 Extended Lobby Slots provides the lobby controls and loading-screen roster. When both plugins are installed, Local Co-op Slots applies the host's lobby capacity and assigned survivors in the map. Direct character picks get priority. Random picks use available survivors from the campaign's cast first and draw from the other cast after those roles are filled.
 
 The standard in-game menu works with Local Co-op Slots alone. If you used an earlier combined DLL, replace it with this version before installing the separate companion plugin. [Extended Lobby Slots](https://github.com/Hu-Myo/L4D2-Outbreak-Experience-Extended-Lobby-Slots-Neko)
