@@ -12,5 +12,6 @@ if not exist "%L4N_SDK_DIR%\l4n_plugin.h" (
   exit /b 1
 )
 if not exist build mkdir build
-cl /nologo /utf-8 /std:c++17 /EHsc /W4 /WX /permissive- /MT /O2 /LD /I"%L4N_SDK_DIR%" /Fo:build\plugin.obj /Fe:build\NekoLocalCoopSlots.dll plugin.cpp /link /MACHINE:X86 /DEF:plugin.def bcrypt.lib shell32.lib
+set "CXX_OPTIONS=/nologo /utf-8 /std:c++17 /EHsc /W4 /WX /permissive- /MT /O2"
+cl %CXX_OPTIONS% /LD /I"%L4N_SDK_DIR%" /Fo:build\ /Fe:build\NekoLocalCoopSlots.dll plugin.cpp /link /MACHINE:X86 /DEF:plugin.def bcrypt.lib shell32.lib
 exit /b %errorlevel%

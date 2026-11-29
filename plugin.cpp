@@ -19,6 +19,10 @@
 #include "game_build.hpp"
 #include "game_abi.hpp"
 #include "game_abi_anchors.hpp"
+#include "bot_test_api.hpp"
+#include "extended_lobby.hpp"
+#include "extended_lobby_options.hpp"
+#include "survivor_selection.hpp"
 
 #if !defined(_M_IX86)
 #error Use the x86 toolchain for the Source game server modules.
@@ -26,11 +30,11 @@
 
 namespace {
 
-constexpr int kStockLimit = 4;
-constexpr int kLargestLimit = 8;
+constexpr int kStockLimit = coop_slots::kDefaultLobbySlots;
+constexpr int kLargestLimit = coop_slots::kMaxLobbySlots;
 constexpr int kSurvivorTeam = 2;
 constexpr int kPassingNpcTeam = 4;
-constexpr char kPluginVersion[] = "0.1.6-test";
+constexpr char kPluginVersion[] = "0.1.15-test";
 constexpr char kCvarHash[] = "37d0c98ddfe7fa199d741dfc24526eb435f71f66d2d0e3d0500c4c1be33cb6c5";
 
 // Instance layouts shared by the verified game builds.
@@ -43,6 +47,10 @@ constexpr std::size_t kConVarString = 0x24;
 constexpr std::size_t kConVarInt = 0x30;
 constexpr std::size_t kConVarHasMax = 0x3C;
 constexpr std::size_t kConVarMax = 0x40;
+constexpr std::size_t kPlayerEdict = 0x28;
+constexpr std::size_t kPlayerState = 0x1F70;
+constexpr std::size_t kPlayerCharacter = 0x2BB4;
+constexpr std::size_t kPlayerIdleOwner = 0x4324;
 
 using ActivateFn = void(__thiscall*)(void*, void*, int, int);
 using LevelInitFn = bool(__thiscall*)(void*, const char*, const char*, const char*, const char*, bool, bool);
@@ -80,20 +88,44 @@ struct MapState {
     int highest = 0;
     int survivorSet = 0;
     int reducingTo = 0;
+    bool reducingForChapter = false;
     ULONGLONG reduceDeadline = 0;
     ULONGLONG nextCheck = 0;
+    ULONGLONG nextSmallRosterCheck = 0;
     unsigned checksLeft = 0;
+    ULONGLONG nextAvatarCheck = 0;
+    ULONGLONG avatarDeadline = 0;
+    unsigned resolvedAvatars = 0;
+    coop_slots::BotTestFixture botFixture;
+    extended_lobby::LaunchAvatars botAvatars;
 };
 
 MapState g_map;
+extended_lobby::LaunchAvatars g_sessionAvatars;
 void* g_survivorLimit = nullptr;
 int g_sessionLimit = kStockLimit;
+bool g_smallLobbyLaunch = false;
 bool g_playableLevel = false;
 bool g_waitForActivation = false;
 unsigned g_mapEpoch = 0;
 bool g_passingInstalled = false;
 bool g_passingCoop = false;
 thread_local bool g_spawningPassingNpc = false;
+
+struct ChatRequest {
+    int userId = 0;
+    int avatar = -1;
+    unsigned epoch = 0;
+};
+
+SRWLOCK g_chatLock = SRWLOCK_INIT;
+std::array<ChatRequest, kLargestLimit> g_chatRequests{};
+std::atomic<bool> g_chatPending{false};
+void* g_chatEvents = nullptr;
+bool g_chatListening = false;
+
+void StartChatForMap();
+void StopChatForMap();
 
 template <typename T>
 T Read(const void* base, std::size_t offset) {
@@ -292,18 +324,17 @@ bool IsCoop() {
     return name && std::strcmp(name, "coop") == 0;
 }
 
-bool LobbyRequestsEight(int nativeSlots) {
-    if (nativeSlots == kLargestLimit) return true;
-    // The engine copies Members/numSlots into the game server. The current
-    // session preserves the lobby value when map setup has already reset it.
+int InitialLobbyLimit(int nativeSlots) {
+    // The session can retain the lobby size when map setup resets the server slots.
     void* framework = Read<void*>(g_engine, g_build->engine.matchFramework);
-    if (!framework) return false;
+    if (!framework) return coop_slots::StartingLobbySlots(0, nativeSlots, g_sessionLimit);
     using GetObjectFn = void*(__thiscall*)(void*);
     void* session = Method<GetObjectFn>(framework, 9)(framework);
     void* settings = session ? Method<GetObjectFn>(session, 1)(session) : nullptr;
     using GetIntFn = int(__thiscall*)(void*, const char*, int);
     const auto getInt = reinterpret_cast<GetIntFn>(g_engine + g_build->engine.keyValuesGetInt);
-    return settings && getInt(settings, "Members/numSlots", 0) == kLargestLimit;
+    const int lobbySlots = settings ? getInt(settings, "Members/numSlots", 0) : 0;
+    return coop_slots::StartingLobbySlots(lobbySlots, nativeSlots, g_sessionLimit);
 }
 
 int HumanConnections() {
@@ -324,13 +355,24 @@ struct Survivors {
 
 void* PlayerInfo(const void* player) {
     using GetPlayerInfoFn = void*(__thiscall*)(void*, void*);
-    void* edict = Read<void*>(player, 0x28);
+    void* edict = Read<void*>(player, kPlayerEdict);
     return edict ? Method<GetPlayerInfoFn>(g_playerInfoManager, 0)(g_playerInfoManager, edict) : nullptr;
 }
 
 bool IsBot(void* info) {
     using IsFakeClientFn = bool(__thiscall*)(void*);
     return info && Method<IsFakeClientFn>(info, 11)(info);
+}
+
+bool SupportsLobbyAvatarLookup() {
+    // Verify the stock server call to IVEngineServer::GetClientXUID before
+    // using the same vtable method on connected player edicts.
+    constexpr std::size_t call = 0x26CF32;
+    constexpr char code[] = "\x8B\x01\x8B\x80\x20\x02\x00\x00\x52\xFF\xD0\x8B\xC8\x0B\xCA";
+    return g_build == &coop_slots::kSteam26770911 &&
+           coop_slots::HasImageAccess(reinterpret_cast<HMODULE>(g_server), call,
+                                      sizeof(code) - 1, coop_slots::ImageAccess::Code) &&
+           std::memcmp(g_server + call, code, sizeof(code) - 1) == 0;
 }
 
 int MaxServerClients() {
@@ -432,6 +474,7 @@ void HideMenu() {
 
 void StopMap() {
     HideMenu();
+    StopChatForMap();
     g_creditsCharacters.store(0);
     g_activeRules.store(nullptr);
     if (g_map.ownsServerSlots && Read<int>(LocalServer(), kServerSlots) == g_sessionLimit) {
@@ -443,30 +486,44 @@ void StopMap() {
     g_passingCoop = false;
 }
 
+bool CanReduceTo(const Survivors& team, int requested) {
+    return HumanConnections() <= requested && team.humans + team.idleOwners <= requested &&
+           team.count - requested <= team.freeBotCount;
+}
+
+bool QueueSpareBotRemoval(const Survivors& team, int excess) {
+    if (excess <= 0 || excess > team.freeBotCount) return false;
+    void* engine = Read<void*>(g_server, g_build->server.engineServer);
+    if (!engine) return false;
+    using CommandFn = void(__thiscall*)(void*, const char*);
+    const auto command = Method<CommandFn>(engine, 0x94 / sizeof(void*));
+    for (int index = 0; index < excess; ++index) {
+        char text[40];
+        const int id = team.freeBotIds[team.freeBotCount - 1 - index];
+        std::snprintf(text, sizeof(text), "kickid %d\n", id);
+        command(engine, text);
+    }
+    return true;
+}
+
 bool ApplyLimit(int requested, bool newChapter) {
+    const int minimum = g_smallLobbyLaunch ? coop_slots::kMinLobbySlots : kStockLimit;
     if (!g_map.rules || !g_survivorLimit || !HasLocalServer() ||
-        requested < kStockLimit || requested > g_map.highest) return false;
+        requested < minimum || requested > g_map.highest) return false;
 
     const int current = Read<int>(g_survivorLimit, kConVarInt);
-    if (requested < current) {
+    if (requested < current || requested < kStockLimit) {
         const auto team = GetSurvivors();
         const int excess = team.count - requested;
-        if (HumanConnections() > requested || team.humans + team.idleOwners > requested || excess > team.freeBotCount) {
+        if (!CanReduceTo(team, requested)) {
             g_reduceBlocked.store(true);
             Log("Kept %d slots because reducing to %d could remove an occupied seat.", current, requested);
             return false;
         }
-        if (excess > 0) {
-            void* engine = Read<void*>(g_server, g_build->server.engineServer);
-            if (!engine) return false;
-            using CommandFn = void(__thiscall*)(void*, const char*);
-            for (int index = 0; index < excess; ++index) {
-                char command[40];
-                const int id = team.freeBotIds[team.freeBotCount - 1 - index];
-                std::snprintf(command, sizeof(command), "kickid %d\n", id);
-                Method<CommandFn>(engine, 0x94 / sizeof(void*))(engine, command);
-            }
+        if (excess > 0 && requested < current) {
+            if (!QueueSpareBotRemoval(team, excess)) return false;
             g_map.reducingTo = requested;
+            g_map.reducingForChapter = newChapter;
             g_map.reduceDeadline = GetTickCount64() + 5000;
             g_map.nextCheck = GetTickCount64() + 100;
             g_map.checksLeft = 0;
@@ -486,7 +543,7 @@ bool ApplyLimit(int requested, bool newChapter) {
     }
 
     Write(g_survivorLimit, kConVarMax, static_cast<float>(requested));
-    if (requested > kStockLimit || g_map.originalServerSlots == kLargestLimit) {
+    if (requested != kStockLimit || g_map.originalServerSlots == kLargestLimit) {
         Write(LocalServer(), kServerSlots, requested);
         g_map.ownsServerSlots = true;
     } else if (g_map.ownsServerSlots) {
@@ -496,12 +553,42 @@ bool ApplyLimit(int requested, bool newChapter) {
 
     g_sessionLimit = requested;
     g_effective.store(requested);
-    g_activeRules.store(requested > kStockLimit ? g_map.rules : nullptr);
+    g_activeRules.store(requested != kStockLimit ? g_map.rules : nullptr);
     g_reduceBlocked.store(false);
     g_map.nextCheck = GetTickCount64() + (newChapter ? 1500 : 150);
+    g_map.nextSmallRosterCheck = g_map.nextCheck;
     g_map.checksLeft = 80;
     Log("Host limit %d applied (%s).", requested, newChapter ? "map activation" : "L4N menu");
     return true;
+}
+
+bool ConsumeLobbyLaunch(extended_lobby::LaunchOptions& launch) {
+    const auto lobby = GetModuleHandleW(L"NekoExtendedLobbySlots.dll");
+    using Consume = int (__cdecl*)(extended_lobby::LaunchOptions*);
+#pragma warning(suppress : 4191)
+    const auto consume = lobby ? reinterpret_cast<Consume>(GetProcAddress(lobby, "NekoConsumeLobbyLaunchV1")) : nullptr;
+    return consume && consume(&launch) == 1 && coop_slots::ValidLobbySlots(launch.slots) &&
+           launch.avatars.count <= launch.avatars.players.size();
+}
+
+void ReadBotTestFixture(int highest, int initialLimit) {
+    if (HumanConnections() > 1) return;
+    const auto plugin = GetModuleHandleW(L"NekoBotSurvivorTest.dll");
+    using ReadFixture = int (__cdecl*)(coop_slots::BotTestFixture*);
+#pragma warning(suppress : 4191)
+    const auto read = plugin ? reinterpret_cast<ReadFixture>(GetProcAddress(plugin, "NekoReadBotSurvivorTestV1")) : nullptr;
+    coop_slots::BotTestFixture fixture;
+    if (!read || read(&fixture) != 1 || !fixture.count ||
+        (fixture.survivorSet && fixture.survivorSet != g_map.survivorSet)) return;
+    const int limit = fixture.limit ? fixture.limit : initialLimit;
+    if (!coop_slots::ValidLobbySlots(limit) || limit > highest || fixture.count >= static_cast<unsigned>(limit)) {
+        Log("Bot test ignored: requested bot choices do not fit the hosted limit.");
+        return;
+    }
+    for (unsigned index = 0; index < fixture.count; ++index) {
+        if (fixture.choices[index] != -1 && !coop_slots::IsLobbyAvatar(fixture.choices[index])) return;
+    }
+    g_map.botFixture = fixture;
 }
 
 void PrepareHostedMap() {
@@ -528,16 +615,50 @@ void PrepareHostedMap() {
     g_map.highest = highest;
     g_map.survivorSet = reinterpret_cast<int(__cdecl*)()>(g_server + g_build->server.survivorSet)();
     g_map.originalServerSlots = Read<int>(LocalServer(), kServerSlots);
-    const bool eightSlotLobby = newSession && LobbyRequestsEight(g_map.originalServerSlots);
-    const int initial = eightSlotLobby ? kLargestLimit : g_sessionLimit;
-    if (!ApplyLimit((std::min)(initial, highest), true)) {
+    extended_lobby::LaunchOptions launch;
+    const bool hasLaunch = newSession && ConsumeLobbyLaunch(launch);
+    if (newSession) g_smallLobbyLaunch = hasLaunch && launch.slots < kStockLimit;
+    int initial = newSession
+        ? (hasLaunch ? launch.slots : InitialLobbyLimit(g_map.originalServerSlots)) : g_sessionLimit;
+    if (!hasLaunch && !g_sessionAvatars.count) {
+        ReadBotTestFixture(highest, initial);
+        if (g_map.botFixture.limit) {
+            initial = g_map.botFixture.limit;
+            g_smallLobbyLaunch = initial < kStockLimit;
+        }
+    }
+    if (!ApplyLimit((std::min)(initial, highest), true) &&
+        !(initial < kStockLimit && ApplyLimit(kStockLimit, true))) {
         StopMap();
         return;
     }
-    if (g_map.survivorSet == 1 && highest > kStockLimit) PrepareCreditsNames();
-    if (eightSlotLobby) Log("Eight-seat lobby detected; applied a host limit of %d.", g_sessionLimit);
+    if (hasLaunch) {
+        g_sessionAvatars = launch.avatars;
+        if (g_sessionAvatars.count && !SupportsLobbyAvatarLookup()) {
+            g_sessionAvatars = {};
+            Log("Lobby character matching is unavailable on this server build.");
+        }
+    }
+    if (g_sessionAvatars.count &&
+        !extended_lobby::ResolveLaunchAvatars(g_sessionAvatars, g_map.survivorSet)) {
+        Log("Unable to resolve lobby survivor selections for campaign survivor set %d.", g_map.survivorSet);
+        g_sessionAvatars = {};
+    }
+    if (g_sessionAvatars.count || g_map.botFixture.count) {
+        const auto now = GetTickCount64();
+        g_map.nextAvatarCheck = now + 750;
+        g_map.avatarDeadline = now + 120000;
+    }
+    if (g_map.survivorSet == 1 && (highest > kStockLimit || g_sessionAvatars.count)) PrepareCreditsNames();
+    if (newSession && initial != kStockLimit) {
+        if (g_map.reducingTo == initial)
+            Log("Lobby requested %d slots; waiting for spare bots to leave.", initial);
+        else
+            Log("Lobby requested %d slots; applied a host limit of %d.", initial, g_sessionLimit);
+    }
     g_mapEpoch = (g_mapEpoch % 0xFFFFFFu) + 1;
     g_menuContext.store((g_mapEpoch << 8) | static_cast<unsigned>(highest));
+    StartChatForMap();
     Log("Local host menu enabled (4-%d), campaign survivor set %d.", highest, g_map.survivorSet);
 }
 
@@ -587,55 +708,380 @@ constexpr std::array<Character, 4> kSecondGame{{
     {"Ellis", "models/survivors/survivor_mechanic.mdl", "who:Mechanic:0"},
 }};
 
+const Character& CampaignSurvivor(int identity) {
+    if (g_map.survivorSet == 2) {
+        return identity < kStockLimit ? kSecondGame[identity] : kFirstGame[identity - kStockLimit];
+    }
+    constexpr int campaignOrder[]{0, 1, 3, 2};
+    return identity < kStockLimit ? kFirstGame[campaignOrder[identity]] : kSecondGame[identity - kStockLimit];
+}
+
+bool PrecacheSurvivor(void* engine, const Character& character) {
+    using IsPrecachedFn = bool(__thiscall*)(void*, const char*);
+    using PrecacheFn = int(__thiscall*)(void*, const char*, bool);
+    return Method<IsPrecachedFn>(engine, 9)(engine, character.model) ||
+           Method<PrecacheFn>(engine, 5)(engine, character.model, true) > 0;
+}
+
+const char* PlayerModel(void* info) {
+    using GetModelFn = const char*(__thiscall*)(void*);
+    return info ? Method<GetModelFn>(info, 20)(info) : nullptr;
+}
+
+bool SetSurvivorAppearance(void* player, void* info, const Character& character, int identity = -1) {
+    using SetModelFn = void(__thiscall*)(void*, const char*);
+    using SetCharacterFn = void(__thiscall*)(void*, int);
+    Method<SetModelFn>(player, 27)(player, character.model);
+    if (identity >= 0)
+        reinterpret_cast<SetCharacterFn>(g_server + g_build->server.setCharacter)(player, identity);
+    reinterpret_cast<SetModelFn>(g_server + g_build->server.setResponseContext)(player, character.responseContext);
+    const char* model = PlayerModel(info);
+    return model && _stricmp(model, character.model) == 0;
+}
+
+bool SetSurvivorIdentity(void* engine, void* player, void* info, int identity, const Character& character) {
+    using SetFakeClientValueFn = void(__thiscall*)(void*, void*, const char*, const char*);
+    using NetworkChangedFn = void(__thiscall*)(void*, void*);
+    constexpr std::size_t playerClass = 0x2918;
+    if (Read<int>(player, playerClass) != identity + 1) {
+        Method<NetworkChangedFn>(player, 0x20C / sizeof(void*))(player,
+            static_cast<std::uint8_t*>(player) + playerClass);
+        Write(player, playerClass, identity + 1);
+    }
+    const bool appearanceSet = SetSurvivorAppearance(player, info, character, identity);
+    if (g_map.survivorSet == 1 && identity >= kStockLimit && IsBot(info)) {
+        Method<SetFakeClientValueFn>(engine, 0x15C / sizeof(void*))(engine,
+            Read<void*>(player, kPlayerEdict), "name", character.name);
+    }
+    if (!appearanceSet || Read<int>(player, kPlayerCharacter) != identity)
+        return false;
+    if (g_map.survivorSet == 1 && identity >= kStockLimit && g_creditsInstalled)
+        g_creditsCharacters.fetch_or(1u << (identity - kStockLimit));
+    return true;
+}
+
 void SetExtraCharacter(std::uint64_t newSlots, const Survivors& before) {
     if (!newSlots || (newSlots & (newSlots - 1)) || (g_map.survivorSet != 1 && g_map.survivorSet != 2)) return;
-    const auto available = std::find(before.characters.begin() + 4, before.characters.end(), 0);
+    const auto available = std::find(before.characters.begin() + kStockLimit, before.characters.end(), 0);
     if (available == before.characters.end()) return;
     const int identity = static_cast<int>(available - before.characters.begin());
-    const Character& character = (g_map.survivorSet == 1 ? kSecondGame : kFirstGame)[identity - 4];
+    const Character& character = CampaignSurvivor(identity);
     int index = 1;
     for (; (newSlots & 1) == 0; newSlots >>= 1) ++index;
     const auto byIndex = reinterpret_cast<PlayerByIndexFn>(g_server + g_build->server.playerByIndex);
     void* bot = byIndex(index);
-    if (!bot || Read<int>(bot, 0x238) != kSurvivorTeam || Read<int>(bot, 0x4324) > 0 || !IsBot(PlayerInfo(bot))) return;
-
+    if (!bot || Read<int>(bot, 0x238) != kSurvivorTeam || Read<int>(bot, kPlayerIdleOwner) > 0) return;
+    void* info = PlayerInfo(bot);
+    if (!IsBot(info)) return;
     void* engine = Read<void*>(g_server, g_build->server.engineServer);
     if (!engine) return;
-    using IsPrecachedFn = bool(__thiscall*)(void*, const char*);
-    using PrecacheFn = int(__thiscall*)(void*, const char*, bool);
-    if (!Method<IsPrecachedFn>(engine, 9)(engine, character.model) &&
-        Method<PrecacheFn>(engine, 5)(engine, character.model, true) <= 0) {
+    if (!PrecacheSurvivor(engine, character)) {
         Log("Model not available for extra survivor %s; retained the stock bot.", character.name);
         return;
     }
-
-    using SetModelFn = void(__thiscall*)(void*, const char*);
-    using SetCharacterFn = void(__thiscall*)(void*, int);
-    using SetFakeClientValueFn = void(__thiscall*)(void*, void*, const char*, const char*);
-    using NetworkChangedFn = void(__thiscall*)(void*, void*);
-    constexpr std::size_t playerClass = 0x2918;
-    if (Read<int>(bot, playerClass) != identity + 1) {
-        Method<NetworkChangedFn>(bot, 0x20C / sizeof(void*))(bot, static_cast<std::uint8_t*>(bot) + playerClass);
-        Write(bot, playerClass, identity + 1);
-    }
-    Method<SetModelFn>(bot, 27)(bot, character.model);
-    reinterpret_cast<SetCharacterFn>(g_server + g_build->server.setCharacter)(bot, identity);
-    reinterpret_cast<SetModelFn>(g_server + g_build->server.setResponseContext)(bot, character.responseContext);
-    if (g_map.survivorSet == 1) {
-        Method<SetFakeClientValueFn>(engine, 0x15C / sizeof(void*))(engine, Read<void*>(bot, 0x28), "name", character.name);
-    }
-
-    using GetModelFn = const char*(__thiscall*)(void*);
-    void* info = PlayerInfo(bot);
-    const char* model = info ? Method<GetModelFn>(info, 20)(info) : nullptr;
-    if (model && std::strcmp(model, character.model) == 0 && Read<int>(bot, 0x2BB4) == identity) {
-        if (g_map.survivorSet == 1 && g_creditsInstalled) {
-            g_creditsCharacters.fetch_or(1u << (identity - kStockLimit));
-        }
+    if (SetSurvivorIdentity(engine, bot, info, identity, character)) {
         Log("Extra survivor %s ready (identity %d, survivor set %d, team %d, model %s).", character.name,
-            identity, g_map.survivorSet, Read<int>(bot, 0x238), model);
+            identity, g_map.survivorSet, Read<int>(bot, 0x238), character.model);
     } else {
         Log("Could not verify the final character and model for extra survivor %s.", character.name);
+    }
+}
+
+struct LobbyAvatarActor {
+    void* player = nullptr;
+    void* info = nullptr;
+    int selection = -1;
+};
+
+int FindLobbySelection(void* engine, void* player, void* info) {
+    void* edict = Read<void*>(player, kPlayerEdict);
+    if (!info || !edict || Read<int>(player, kPlayerState) == 2) return -1;
+    using GetClientXuidFn = std::uint64_t(__thiscall*)(void*, void*);
+    const auto xuid = Method<GetClientXuidFn>(engine, 0x220 / sizeof(void*))(engine, edict);
+    for (std::size_t index = 0; xuid && index < g_sessionAvatars.count; ++index) {
+        if (g_sessionAvatars.players[index].xuid == xuid) return static_cast<int>(index);
+    }
+    return -1;
+}
+
+bool ResolveBotTestRoster(unsigned reserved) {
+    auto& roster = g_map.botAvatars;
+    if (roster.count) return true;
+    roster.count = g_map.botFixture.count;
+    for (std::size_t index = 0; index < roster.count; ++index) {
+        roster.players[index].identity = g_map.botFixture.choices[index];
+    }
+    if (extended_lobby::ResolveLaunchAvatars(roster, g_map.survivorSet, reserved)) return true;
+    roster = {};
+    return false;
+}
+
+void AssignLobbyAvatars(ULONGLONG now) {
+    if (!g_map.avatarDeadline || now < g_map.nextAvatarCheck) return;
+    const bool botTest = g_map.botFixture.count != 0;
+    const std::size_t participants = botTest ? g_map.botFixture.count : g_sessionAvatars.count;
+    const auto pending = ((1u << participants) - 1u) & ~g_map.resolvedAvatars;
+    if (botTest && HumanConnections() > 1) {
+        g_map.avatarDeadline = 0;
+        Log("Bot test stopped because another human joined the hosted session.");
+        return;
+    }
+    if (!pending || now >= g_map.avatarDeadline) {
+        if (pending) Log("%s survivor choices did not resolve before the deadline (pending=0x%x).",
+                         botTest ? "Bot test" : "Lobby", pending);
+        g_map.avatarDeadline = 0;
+        return;
+    }
+    g_map.nextAvatarCheck = now + 350;
+    void* engine = Read<void*>(g_server, g_build->server.engineServer);
+    if (!engine) return;
+
+    std::array<LobbyAvatarActor, coop_slots::kLobbyAvatarCount> actors{};
+    std::array<coop_slots::LobbyAvatarSeat, coop_slots::kLobbyAvatarCount> seats{};
+    const auto byIndex = reinterpret_cast<PlayerByIndexFn>(g_server + g_build->server.playerByIndex);
+    const int maxClients = MaxServerClients();
+    std::size_t count = 0;
+    std::size_t freeBots = 0;
+    unsigned protectedAvatars = 0;
+    for (int index = 1; index <= maxClients; ++index) {
+        void* player = byIndex(index);
+        if (!player || Read<int>(player, 0x238) != kSurvivorTeam) continue;
+        if (count == seats.size()) return;
+        const int identity = Read<int>(player, kPlayerCharacter);
+        if (!coop_slots::IsLobbyAvatar(identity)) return;
+        void* info = PlayerInfo(player);
+        if (!info) return;
+        const bool bot = IsBot(info);
+        const bool freeBot = bot && Read<int>(player, kPlayerIdleOwner) <= 0;
+        int selection = !botTest && !bot ? FindLobbySelection(engine, player, info) : -1;
+        if (botTest && freeBot) {
+            if (freeBots < participants) selection = static_cast<int>(freeBots);
+            ++freeBots;
+        } else if (botTest) {
+            const int canonical = coop_slots::CanonicalLobbyAvatar(g_map.survivorSet, identity);
+            if (!coop_slots::IsLobbyAvatar(canonical)) return;
+            protectedAvatars |= 1u << canonical;
+        }
+        actors[count] = {player, info, selection};
+        seats[count++] = {identity, -1, freeBot && selection < 0};
+    }
+    if (botTest && (HumanConnections() != 1 || freeBots < participants || count < static_cast<std::size_t>(g_sessionLimit) ||
+                    !ResolveBotTestRoster(protectedAvatars))) return;
+    const auto& roster = botTest ? g_map.botAvatars : g_sessionAvatars;
+    for (std::size_t index = 0; index < count; ++index) {
+        const auto selection = actors[index].selection;
+        if (selection >= 0) {
+            seats[index].requested = coop_slots::CampaignLobbyAvatar(g_map.survivorSet,
+                                                                     roster.players[selection].assigned);
+        }
+    }
+
+    const auto plan = coop_slots::PlanLobbyAvatars(seats, count);
+    if (!plan.valid || !plan.honored) return;
+    for (std::size_t index = 0; index < count; ++index) {
+        if (plan.identities[index] != seats[index].identity &&
+            !PrecacheSurvivor(engine, CampaignSurvivor(plan.identities[index]))) return;
+    }
+    for (std::size_t index = 0; index < count; ++index) {
+        const auto& actor = actors[index];
+        const int identity = plan.identities[index];
+        const auto& character = CampaignSurvivor(identity);
+        const auto* model = PlayerModel(actor.info);
+        const bool testChoice = botTest && actor.selection >= 0 && (plan.honored & (1u << index));
+        if (identity != seats[index].identity &&
+            !SetSurvivorIdentity(engine, actor.player, actor.info, identity, character)) return;
+        if (identity == seats[index].identity && testChoice && (!model || _stricmp(model, character.model) != 0) &&
+            (!PrecacheSurvivor(engine, character) ||
+             !SetSurvivorIdentity(engine, actor.player, actor.info, identity, character))) return;
+    }
+    for (std::size_t index = 0; index < count; ++index) {
+        const auto& actor = actors[index];
+        if (!(plan.honored & (1u << index)) || actor.selection < 0 || !(pending & (1u << actor.selection))) continue;
+        const auto& choice = roster.players[actor.selection];
+        const int identity = plan.identities[index];
+        const auto& character = CampaignSurvivor(identity);
+        const int appearance = coop_slots::CampaignLobbyAvatar(g_map.survivorSet,
+                                                               choice.appearance);
+        if (appearance >= 0 && appearance != identity) {
+            const auto& clone = CampaignSurvivor(appearance);
+            if (!PrecacheSurvivor(engine, clone) || !SetSurvivorAppearance(actor.player, actor.info, clone)) continue;
+        }
+        if (g_map.survivorSet == 1 && identity >= kStockLimit && g_creditsInstalled)
+            g_creditsCharacters.fetch_or(1u << (identity - kStockLimit));
+        if (botTest) {
+            const auto* model = PlayerModel(actor.info);
+            if (Read<int>(actor.player, kPlayerCharacter) != identity ||
+                !model || _stricmp(model, character.model) != 0) continue;
+            Log("Bot test seat %d input=%s chosen=%s survivor_set=%d old=%d actual=%d model=%s.",
+                actor.selection + 1,
+                coop_slots::IsLobbyAvatar(choice.identity) ? CampaignSurvivor(
+                    coop_slots::CampaignLobbyAvatar(g_map.survivorSet, choice.identity)).name : "random",
+                character.name, g_map.survivorSet, seats[index].identity, identity, model);
+        } else {
+            Log("Lobby character %s matched to its connected player (identity %d, survivor set %d).",
+                character.name, identity, g_map.survivorSet);
+        }
+        g_map.resolvedAvatars |= 1u << actor.selection;
+    }
+}
+
+void RememberChatAvatar(void* engine, void* player, int identity, int appearance) {
+    if (!SupportsLobbyAvatarLookup()) return;
+    using GetClientXuidFn = std::uint64_t(__thiscall*)(void*, void*);
+    void* edict = Read<void*>(player, kPlayerEdict);
+    if (!edict) return;
+    const auto xuid = Method<GetClientXuidFn>(engine, 0x220 / sizeof(void*))(engine, edict);
+    if (!xuid) return;
+    auto& choices = g_sessionAvatars;
+    std::size_t index = 0;
+    while (index < choices.count && choices.players[index].xuid != xuid) ++index;
+    if (index == choices.players.size()) return;
+    if (index == choices.count) ++choices.count;
+    const int canonical = coop_slots::CanonicalLobbyAvatar(g_map.survivorSet, identity);
+    choices.players[index] = {xuid, canonical, appearance, canonical};
+    g_map.resolvedAvatars |= 1u << index;
+}
+
+void ReplyToChatAvatar(void* engine, void* player, const char* text) {
+    void* edict = Read<void*>(player, kPlayerEdict);
+    if (!edict || (*static_cast<void***>(engine))[46] != g_engine + 0x1325B0) return;
+    using ClientPrintFn = void(__thiscall*)(void*, void*, const char*);
+    Method<ClientPrintFn>(engine, 46)(engine, edict, text);
+}
+
+void ApplyChatAvatar(const ChatRequest& request) {
+    const int desired = coop_slots::CampaignLobbyAvatar(g_map.survivorSet, request.avatar);
+    if (desired < 0) return;
+    const auto& character = CampaignSurvivor(desired);
+    const auto byIndex = reinterpret_cast<PlayerByIndexFn>(g_server + g_build->server.playerByIndex);
+    using PlayerFlagFn = bool(__thiscall*)(void*);
+    using UserIdFn = int(__thiscall*)(void*);
+    void* player = nullptr;
+    void* info = nullptr;
+    bool occupied = false;
+    const int maxClients = MaxServerClients();
+    for (int index = 1; index <= maxClients; ++index) {
+        void* seat = byIndex(index);
+        if (!seat || Read<int>(seat, 0x238) != kSurvivorTeam) continue;
+        void* seatInfo = PlayerInfo(seat);
+        if (seatInfo && Method<UserIdFn>(seatInfo, 1)(seatInfo) == request.userId) {
+            if (IsBot(seatInfo) || !Method<PlayerFlagFn>(seatInfo, 7)(seatInfo) ||
+                Method<PlayerFlagFn>(seatInfo, 12)(seatInfo) || Read<int>(seat, kPlayerState) == 2) return;
+            player = seat;
+            info = seatInfo;
+            continue;
+        }
+        const char* model = PlayerModel(seatInfo);
+        occupied |= Read<int>(seat, kPlayerCharacter) == desired ||
+                    (model && _stricmp(model, character.model) == 0);
+    }
+    if (!player) return;
+    const int previous = Read<int>(player, kPlayerCharacter);
+    void* engine = Read<void*>(g_server, g_build->server.engineServer);
+    if (!engine || !coop_slots::IsLobbyAvatar(previous)) return;
+
+    const bool clone = occupied && previous != desired;
+    const int identity = clone ? previous : desired;
+    if (!PrecacheSurvivor(engine, character)) {
+        ReplyToChatAvatar(engine, player, "[L4N] Survivor model could not be loaded.\n");
+        return;
+    }
+
+    const char* previousModel = PlayerModel(info);
+    const Character* previousAppearance = &CampaignSurvivor(previous);
+    for (int candidate = 0; previousModel && coop_slots::IsLobbyAvatar(candidate); ++candidate) {
+        const auto& appearance = CampaignSurvivor(candidate);
+        if (_stricmp(previousModel, appearance.model) != 0) continue;
+        previousAppearance = &appearance;
+        break;
+    }
+    const bool changed = identity == previous
+        ? SetSurvivorAppearance(player, info, character)
+        : SetSurvivorIdentity(engine, player, info, identity, character);
+    if (!changed) {
+        if (identity == previous) SetSurvivorAppearance(player, info, *previousAppearance);
+        else SetSurvivorIdentity(engine, player, info, previous, *previousAppearance);
+        ReplyToChatAvatar(engine, player, "[L4N] Survivor could not be changed.\n");
+        return;
+    }
+
+    RememberChatAvatar(engine, player, identity, clone ? request.avatar : -1);
+    char message[96];
+    std::snprintf(message, sizeof(message), "[L4N] Survivor selected: %s%s\n", character.name,
+                  clone ? " (appearance copy)" : "");
+    ReplyToChatAvatar(engine, player, message);
+    Log("Chat survivor %s applied for userid %d (slot %d -> %d, survivor set %d, clone=%d).",
+        character.name, request.userId, previous, Read<int>(player, kPlayerCharacter), g_map.survivorSet, clone ? 1 : 0);
+}
+
+class ChatListener {
+public:
+    virtual ~ChatListener() = default;
+
+    virtual void FireGameEvent(void* event) {
+        const auto epoch = g_menuContext.load() >> 8;
+        if (!epoch || !event || Read<const void*>(event, 0) != g_engine + 0x388224) return;
+        using ReadTextFn = const char*(__thiscall*)(void*, const char*, const char*);
+        const char* text = Method<ReadTextFn>(event, 9)(event, "text", "");
+        const int avatar = text ? coop_slots::ChatAvatar(text) : -1;
+        if (avatar < 0) return;
+        using ReadIntFn = int(__thiscall*)(void*, const char*, int);
+        const int userId = Method<ReadIntFn>(event, 6)(event, "userid", 0);
+        if (userId <= 0) return;
+
+        AcquireSRWLockExclusive(&g_chatLock);
+        const auto same = [userId, epoch](const ChatRequest& pending) {
+            return pending.userId == userId && pending.epoch == epoch;
+        };
+        auto slot = std::find_if(g_chatRequests.begin(), g_chatRequests.end(), same);
+        if (slot == g_chatRequests.end()) {
+            slot = std::find_if(g_chatRequests.begin(), g_chatRequests.end(), [epoch](const ChatRequest& pending) {
+                return !pending.userId || pending.epoch != epoch;
+            });
+        }
+        if (slot != g_chatRequests.end()) {
+            *slot = {userId, avatar, epoch};
+            g_chatPending.store(true);
+        }
+        ReleaseSRWLockExclusive(&g_chatLock);
+    }
+
+    virtual int GetEventDebugID() { return 42; }
+};
+
+ChatListener g_chatListener;
+
+void StartChatForMap() {
+    if (!g_chatEvents || g_chatListening) return;
+    using AddFn = bool(__thiscall*)(void*, ChatListener*, const char*, bool);
+    g_chatListening = Method<AddFn>(g_chatEvents, 3)(g_chatEvents, &g_chatListener, "player_say", true);
+    Log(g_chatListening ? "Survivor chat commands enabled for the hosted map." :
+                          "Could not listen for player chat on the hosted map.");
+}
+
+void StopChatForMap() {
+    if (g_chatListening) {
+        using RemoveFn = void(__thiscall*)(void*, ChatListener*);
+        Method<RemoveFn>(g_chatEvents, 5)(g_chatEvents, &g_chatListener);
+        g_chatListening = false;
+    }
+    AcquireSRWLockExclusive(&g_chatLock);
+    g_chatRequests = {};
+    g_chatPending.store(false);
+    ReleaseSRWLockExclusive(&g_chatLock);
+}
+
+void ProcessChatAvatars() {
+    if (!g_chatPending.load() || !IsCoop()) return;
+    AcquireSRWLockExclusive(&g_chatLock);
+    const auto requests = g_chatRequests;
+    g_chatRequests = {};
+    g_chatPending.store(false);
+    ReleaseSRWLockExclusive(&g_chatLock);
+
+    const auto epoch = g_menuContext.load() >> 8;
+    for (const auto& request : requests) {
+        if (request.userId > 0 && request.epoch == epoch) ApplyChatAvatar(request);
     }
 }
 
@@ -649,7 +1095,10 @@ void UpdateRoster() {
             const int character = static_cast<int>(fewest - team.characters.begin());
             reinterpret_cast<AddSurvivorFn>(g_server + g_build->server.addSurvivor)(director, character);
             const auto after = GetSurvivors();
-            SetExtraCharacter(after.slots & ~team.slots, team);
+            // A launch choice may move a human to the extra cast before bots
+            // spawn. Fill the primary identity it vacated first.
+            if (!g_map.resolvedAvatars || *fewest != 0 || after.characters[character] == 0)
+                SetExtraCharacter(after.slots & ~team.slots, team);
             team = after;
         }
     }
@@ -683,7 +1132,7 @@ void __fastcall GameFrame(void* self, void*, bool simulating) {
         if (GetSurvivors().count <= g_map.reducingTo) {
             const int limit = g_map.reducingTo;
             g_map.reducingTo = 0;
-            if (IsCoop() && ApplyLimit(limit, false)) return;
+            if (IsCoop() && ApplyLimit(limit, g_map.reducingForChapter)) return;
         } else if (now >= g_map.reduceDeadline) {
             g_map.reducingTo = 0;
             Log("Could not confirm the spare bots were removed; kept the current host limit.");
@@ -695,9 +1144,23 @@ void __fastcall GameFrame(void* self, void*, bool simulating) {
         g_map.checksLeft = 80;
         return;
     }
-    if (!simulating || !g_map.checksLeft) return;
+    if (simulating) ProcessChatAvatars();
+    const bool smallRoster = g_sessionLimit < kStockLimit;
+    if (!simulating || (!smallRoster && !g_map.checksLeft && !g_map.avatarDeadline)) return;
     const auto now = GetTickCount64();
-    if (now < g_map.nextCheck) return;
+    AssignLobbyAvatars(now);
+    if (smallRoster && now >= g_map.nextSmallRosterCheck) {
+        g_map.nextSmallRosterCheck = now + 1500;
+        const auto team = GetSurvivors();
+        const int excess = team.count - g_sessionLimit;
+        if (excess > 0 && CanReduceTo(team, g_sessionLimit) && QueueSpareBotRemoval(team, excess)) {
+            g_map.nextCheck = now + 350;
+            g_map.checksLeft = 80;
+            Log("Queued removal of %d spare bots added by the campaign at the %d-slot limit.",
+                excess, g_sessionLimit);
+        }
+    }
+    if (!g_map.checksLeft || now < g_map.nextCheck) return;
     g_map.nextCheck = now + 350;
     --g_map.checksLeft;
     UpdateRoster();
@@ -710,6 +1173,7 @@ void __fastcall LevelShutdown(void* self, void*) {
 
 void __fastcall GameShutdown(void* self, void*) {
     StopMap();
+    g_sessionAvatars = {};
     if (g_survivorLimit && g_sessionLimit != kStockLimit) {
         if (Read<float>(g_survivorLimit, kConVarMax) == g_sessionLimit) {
             Write(g_survivorLimit, kConVarMax, static_cast<float>(kStockLimit));
@@ -721,6 +1185,7 @@ void __fastcall GameShutdown(void* self, void*) {
     }
     g_survivorLimit = nullptr;
     g_sessionLimit = kStockLimit;
+    g_smallLobbyLaunch = false;
     g_effective.store(kStockLimit);
     reinterpret_cast<ShutdownFn>(g_server + g_build->server.gameShutdown)(self);
 }
@@ -813,6 +1278,34 @@ bool IsVerifiedCvarInterface(HMODULE module, const void* object) {
            Read<const void*>(object, 0) == base + 0x207AC;
 }
 
+void* FindChatEvents(HMODULE engine, HMODULE server) {
+    constexpr coop_slots::AbiAnchor engineAnchors[]{
+        {0x3887C0, 0xc, false, 3, {0, 4, 8}},
+        {0x181610, 0x30, true, 2, {0xc, 0x21}},
+        {0x388228, 0x4, false, 1, {0}},
+        {0x38823C, 0x10, false, 4, {0, 4, 8, 0xc}},
+        {0x17E9F0, 0x10, true, 0, {}},
+        {0x17E8F0, 0xc, true, 0, {}},
+        {0x17E940, 0xc, true, 0, {}},
+    };
+    constexpr coop_slots::AbiAnchor playerAnchors[]{
+        {0x62B5E8, 0x4, false, 1, {0}},
+        {0x62B600, 0x4, false, 1, {0}},
+        {0x62B610, 0x8, false, 2, {0, 4}},
+        {0x16DD90, 0x15, true, 1, {8}},
+        {0x16B140, 0x10, true, 0, {}},
+        {0x16B170, 0xd, true, 0, {}},
+        {0x16DE00, 0x10, true, 0, {}},
+    };
+    if (!coop_slots::MatchesAbi(engine, engineAnchors, "4911afcbed407fe5f5907459f13938e90a118c92bd4c4a911ee5c31e9e9e7fff") ||
+        !coop_slots::MatchesAbi(server, playerAnchors, "4e543c25dd80eef24ff783208d8dfe3ff0ee00e2d4c693cf1287748ee27fc626"))
+        return nullptr;
+#pragma warning(suppress : 4191)
+    const auto factory = reinterpret_cast<FactoryFn>(GetProcAddress(engine, "CreateInterface"));
+    void* events = factory ? factory("GAMEEVENTSMANAGER002", nullptr) : nullptr;
+    return events && Read<const void*>(events, 0) == g_engine + 0x3887B4 ? events : nullptr;
+}
+
 DWORD WINAPI Start(void*) {
     for (int attempt = 0; attempt < 1200; ++attempt) {
         const auto engine = GetModuleHandleW(L"engine.dll");
@@ -844,6 +1337,7 @@ DWORD WINAPI Start(void*) {
 #pragma warning(suppress : 4191)
             const auto serverFactory = reinterpret_cast<FactoryFn>(serverEntry);
             g_playerInfoManager = serverFactory ? serverFactory("PlayerInfoManager002", nullptr) : nullptr;
+            g_chatEvents = FindChatEvents(engine, server);
             if (g_cvarFactory && g_playerInfoManager &&
                 (!match.structuralServer || g_playerInfoManager == g_server + 0x7829C0) &&
                 (knownCvar || IsVerifiedCvarInterface(cvar, g_cvarFactory("VEngineCvar007", nullptr))) &&
@@ -855,6 +1349,7 @@ DWORD WINAPI Start(void*) {
                 } else {
                     Log("%s recognized. Waiting for a locally hosted campaign.", g_build->name);
                 }
+                if (!g_chatEvents) Log("Chat event compatibility check failed. Survivor chat commands unavailable.");
             } else {
                 Log("Engine entry points did not match.");
             }
