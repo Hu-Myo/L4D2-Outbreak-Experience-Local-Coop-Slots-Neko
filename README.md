@@ -4,7 +4,7 @@
 
 Set the survivor limit in a Left 4 Dead 2 co-op campaign you host. The in-game Neko menu supports four to eight survivors. Start the campaign from the optional Extended Lobby Slots plugin to use a lobby limit of two through eight.
 
-**[Download 0.1.15-test](https://github.com/Hu-Myo/L4D2-Outbreak-Experience-Local-Coop-Slots-Neko/releases/tag/v0.1.15-test)**
+**[Download 0.1.16](https://github.com/Hu-Myo/L4D2-Outbreak-Experience-Local-Coop-Slots-Neko/releases/tag/v0.1.16)**
 
 The Windows plugin supports Steam build `26770911` and the previous verified build. It can also load after an update changes the file hashes if the game functions, object layouts, and hook sites it uses match build `26770911`.
 
