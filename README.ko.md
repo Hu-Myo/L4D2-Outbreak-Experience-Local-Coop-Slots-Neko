@@ -4,7 +4,7 @@
 
 직접 호스트한 레프트 4 데드 2 로컬 협동 캠페인의 생존자 정원을 조절하는 Neko 플러그인입니다. 게임 안에서 4~8명으로 조절할 수 있고, 별도 확장 로비 슬롯 플러그인에서 출발할 때는 로비에서 정한 2~8명으로 시작합니다.
 
-**[0.1.15-test 다운로드](https://github.com/Hu-Myo/L4D2-Outbreak-Experience-Local-Coop-Slots-Neko/releases/tag/v0.1.15-test)**
+**[0.1.16 다운로드](https://github.com/Hu-Myo/L4D2-Outbreak-Experience-Local-Coop-Slots-Neko/releases/tag/v0.1.16)**
 
 Windows용 플러그인은 Steam 빌드 `26770911`과 이전에 확인한 게임 빌드를 지원합니다. 업데이트로 파일 해시가 바뀌어도 플러그인이 사용하는 게임 함수, 데이터 구조, 호출 위치가 `26770911`과 일치하면 로드됩니다.
 
